@@ -30,3 +30,8 @@ python -m venv .venv          # if not already present
 - Select a politician or company (or click a node → "Focus on this node")
   to see its ego network; otherwise the view shows the top-N relationships
   by within-type weight percentile.
+- The **3D Graph** tab renders the same filtered subgraphs with
+  [3d-force-graph](https://github.com/vasturiano/3d-force-graph) (vendored in
+  `assets/`, no CDN needed). Dash callbacks fill a `dcc.Store`; the clientside
+  bridge in `assets/graph3d.js` feeds it to the WebGL scene and pushes
+  node/link clicks back to the server-side detail panel.

@@ -73,7 +73,7 @@ def _weight_desc(row) -> str:
     return f"geo weight {row.weight:.0f}"
 
 
-def get_subgraph(
+def _filter_edges(
     methodology="base",
     edge_types=("trade", "campaign_finance"),
     states=None,
@@ -114,67 +114,115 @@ def get_subgraph(
 
     total = len(df)
     df = df.sort_values("weight_pct", ascending=False).head(max_edges)
+    return df, total
 
-    elements = []
-    for bid in df["src"].unique():
-        p = POLITICIANS.loc[bid]
-        elements.append({
-            "data": {
-                "id": f"p:{bid}",
-                "label": p["Name"],
-                "kind": "politician",
-                "bioguide": bid,
-                "party": p["Party"],
-                "state": p["State"],
-                "chamber": p["Chamber"],
-                "committees": p["Committees"],
-                "color": PARTY_COLORS.get(p["Party"], "#7f7f7f"),
-            }
-        })
-    for tic in df["dst"].unique():
-        c = COMPANIES.loc[tic]
-        elements.append({
-            "data": {
-                "id": f"c:{tic}",
-                "label": c["Company"] if len(str(c["Company"])) <= 28 else str(c["Company"])[:26] + "…",
-                "kind": "company",
-                "ticker": tic,
-                "company": c["Company"],
-                "sector": c["Sector"],
-                "industry": c["Industry"],
-                "color": SECTOR_COLORS.get(c["Sector"], "#aaaaaa"),
-            }
-        })
 
-    merged = methodology == "merged"
-    for row in df.itertuples():
-        data = {
-            "id": f"e:{row.etype}:{row.src}:{row.dst}",
-            "source": f"p:{row.src}",
-            "target": f"c:{row.dst}",
-            "etype": row.etype,
-            "etype_label": ETYPE_LABELS[row.etype],
-            "color": ETYPE_COLORS[row.etype],
-            # 1.5-9px by within-type percentile, so a $3M donation and a
-            # 60-contact lobbying pair both read as "heavy".
-            "width": round(1.5 + 7.5 * row.weight_pct, 2),
-            "event_count": int(row.event_count),
-            "weight_desc": _weight_desc(row),
-            "first": str(row.first_time.date()),
-            "last": str(row.last_time.date()),
-        }
-        if merged:
-            flags = []
-            if row.m_lobby_flag:
-                flags.append("lobbying")
-            if row.m_camp_flag:
-                flags.append("campaign finance")
-            if row.m_geo_flag:
-                flags.append("district industry")
-            data["cross_modality"] = ", ".join(flags)
-        elements.append({"data": data})
-
-    stats = f"Showing {len(df):,} of {total:,} matching relationships"
+def _stats_line(shown, total, politician, company):
+    stats = f"Showing {shown:,} of {total:,} matching relationships"
     if politician or company:
         stats += " (focused view)"
+    return stats
+
+
+def _politician_data(bid):
+    p = POLITICIANS.loc[bid]
+    return {
+        "id": f"p:{bid}",
+        "label": p["Name"],
+        "kind": "politician",
+        "bioguide": bid,
+        "party": p["Party"],
+        "state": p["State"],
+        "chamber": p["Chamber"],
+        "committees": p["Committees"],
+        "color": PARTY_COLORS.get(p["Party"], "#7f7f7f"),
+    }
+
+
+def _company_data(tic):
+    c = COMPANIES.loc[tic]
+    return {
+        "id": f"c:{tic}",
+        "label": c["Company"] if len(str(c["Company"])) <= 28 else str(c["Company"])[:26] + "…",
+        "kind": "company",
+        "ticker": tic,
+        "company": c["Company"],
+        "sector": c["Sector"],
+        "industry": c["Industry"],
+        "color": SECTOR_COLORS.get(c["Sector"], "#aaaaaa"),
+    }
+
+
+def _edge_data(row, merged):
+    data = {
+        "etype": row.etype,
+        "etype_label": ETYPE_LABELS[row.etype],
+        "color": ETYPE_COLORS[row.etype],
+        # 1.5-9px by within-type percentile, so a $3M donation and a
+        # 60-contact lobbying pair both read as "heavy".
+        "width": round(1.5 + 7.5 * row.weight_pct, 2),
+        "event_count": int(row.event_count),
+        "weight_desc": _weight_desc(row),
+        "first": str(row.first_time.date()),
+        "last": str(row.last_time.date()),
+    }
+    if merged:
+        flags = []
+        if row.m_lobby_flag:
+            flags.append("lobbying")
+        if row.m_camp_flag:
+            flags.append("campaign finance")
+        if row.m_geo_flag:
+            flags.append("district industry")
+        data["cross_modality"] = ", ".join(flags)
+    return data
+
+
+def get_subgraph(**kwargs):
+    df, total = _filter_edges(**kwargs)
+    merged = kwargs.get("methodology", "base") == "merged"
+
+    elements = [{"data": _politician_data(bid)} for bid in df["src"].unique()]
+    elements += [{"data": _company_data(tic)} for tic in df["dst"].unique()]
+    for row in df.itertuples():
+        data = _edge_data(row, merged)
+        data["id"] = f"e:{row.etype}:{row.src}:{row.dst}"
+        data["source"] = f"p:{row.src}"
+        data["target"] = f"c:{row.dst}"
+        elements.append({"data": data})
+
+    stats = _stats_line(len(df), total, kwargs.get("politician"), kwargs.get("company"))
     return elements, stats
+
+
+def get_subgraph_3d(**kwargs):
+    """Same filtering as get_subgraph, shaped for 3d-force-graph:
+    {nodes: [...], links: [...]}, with node size scaled by degree."""
+    df, total = _filter_edges(**kwargs)
+    merged = kwargs.get("methodology", "base") == "merged"
+
+    src_deg = df["src"].value_counts()
+    dst_deg = df["dst"].value_counts()
+
+    nodes = []
+    for bid in df["src"].unique():
+        d = _politician_data(bid)
+        d["size"] = 4 + 2 * float(src_deg[bid]) ** 0.5
+        d["tooltip"] = f"{d['label']} — {d['party']}, {d['state']} ({d['chamber']})"
+        nodes.append(d)
+    for tic in df["dst"].unique():
+        d = _company_data(tic)
+        d["size"] = 2 + float(dst_deg[tic]) ** 0.5
+        d["tooltip"] = f"{d['company']} ({tic}) — {d['sector']}"
+        nodes.append(d)
+
+    links = []
+    for row in df.itertuples():
+        data = _edge_data(row, merged)
+        data["source"] = f"p:{row.src}"
+        data["target"] = f"c:{row.dst}"
+        data["width"] = round(data["width"] / 4, 2)  # cylinders read heavier than 2D lines
+        links.append(data)
+
+    stats = _stats_line(len(df), total, kwargs.get("politician"), kwargs.get("company"))
+    return {"nodes": nodes, "links": links}, stats
