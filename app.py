@@ -49,6 +49,7 @@ NAICS_LABELS = {
 COMMITTEE_COLS = [c for c in politicians.columns if c.startswith("Com_") and c != "Com_"]
 
 app = Dash(__name__, title="CongressCritters", suppress_callback_exceptions=True)
+server = app.server
 
 # ── Layout ───────────────────────────────────────────────────────────────────
 app.layout = html.Div([

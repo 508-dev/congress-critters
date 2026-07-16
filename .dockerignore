@@ -1,0 +1,8 @@
+.venv
+__pycache__
+cache
+.git
+.gitignore
+output.txt
+inspect_parquet.py
+*.md
