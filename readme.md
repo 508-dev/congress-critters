@@ -9,13 +9,19 @@ economics, and committee membership.
 
 `processed/` is not in git — it's 1.3GB and most of it (raw lobbying events,
 PyG graph exports, price-sequence tensors) isn't even read by this app. It's
-hosted in a MinIO bucket on our Coolify instance instead. Ask a maintainer for
-the `DATA_URL` (a public-read link to `processed-app.tar.gz`, the ~110MB
-subset this app actually reads: the edge parquets `preprocess.py` aggregates,
-`ml_dataset_continuous.csv`, and the three `*_features.parquet` files).
+hosted in a Cloudflare R2 bucket instead (free at this scale: ~300MB total,
+well under R2's 10GB/month free tier, and R2 has no egress fees). Ask a
+maintainer for the `DATA_URL` (a public-read link to `processed-app.tar.gz`,
+the ~110MB subset this app actually reads: the edge parquets
+`preprocess.py` aggregates, `ml_dataset_continuous.csv`, and the three
+`*_features.parquet` files).
+
+Copy `.env.example` to `.env` and fill in `DATA_URL` — `scripts/fetch_data.sh`
+auto-loads it:
 
 ```sh
-DATA_URL=https://<minio-host>/<bucket>/processed-app.tar.gz ./scripts/fetch_data.sh
+cp .env.example .env   # fill in DATA_URL, then:
+./scripts/fetch_data.sh
 ```
 
 A full backup tarball of everything that used to live in `processed/`
@@ -23,48 +29,32 @@ A full backup tarball of everything that used to live in `processed/`
 `processed-full-backup.tar.gz`, in case another project needs it later.
 
 To publish a new version of the data (maintainers only): regenerate the
-tarball and run `scripts/upload_data.sh`, which needs `MINIO_ENDPOINT`,
-`MINIO_BUCKET`, and MinIO access-key env vars set — see the script header.
+tarball and run `scripts/upload_data.sh`, which needs `R2_ENDPOINT`,
+`R2_BUCKET`, and an R2 API token's access key/secret set in `.env` (or
+exported) — see the script header.
 
-### Standing up MinIO (maintainers only, one-time)
+### Setting up the R2 bucket (maintainers only, one-time)
 
-MinIO isn't in Coolify's one-click template list, but it's a plain Docker
-image, so: in Coolify, **New Resource → Docker Compose (Empty)**, paste in
-`deploy/minio-compose.yml`, and set `MINIO_ROOT_USER` /
-`MINIO_ROOT_PASSWORD` as Coolify env vars for that resource before deploying
-(see the file's header comment for the full walkthrough, including assigning
-a domain to port 9000).
-
-Once it's running, create a bucket (e.g. `congresscritters-data`) in the
-MinIO console and set its anonymous access policy to **read-only** — download
-this JSON as the bucket's custom policy (Console → bucket → Access Policy →
-Custom), substituting the bucket name:
-
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Principal": {"AWS": ["*"]},
-      "Action": ["s3:GetObject"],
-      "Resource": ["arn:aws:s3:::congresscritters-data/*"]
-    }
-  ]
-}
-```
-
-That allows anonymous `GET` (so `DATA_URL` fetches work with no
-credentials) but not listing, uploading, or deleting — uploads still require
-the access key you create in Console → Access Keys, used by
-`scripts/upload_data.sh`.
+1. Cloudflare dashboard → **R2 Object Storage** → Create bucket (e.g.
+   `congresscritters-data`).
+2. Bucket → **Settings** → **Public access** → enable the `r2.dev` public
+   development URL. This is bucket-wide and read-only by nature (R2 doesn't
+   support per-object ACLs, unlike S3/MinIO) — anonymous callers can `GET`
+   objects by name but can't list the bucket or write to it. The resulting
+   `https://pub-<hash>.r2.dev` URL is what `DATA_URL` and the Docker build
+   arg point at.
+3. R2 → **Manage API Tokens** → create a token scoped to this bucket (read +
+   write). This gives you the `R2_ENDPOINT`
+   (`https://<account-id>.r2.cloudflarestorage.com`) plus an access key and
+   secret for `.env` — used only by `scripts/upload_data.sh`, never needed
+   for downloads.
 
 ## Run
 
 ```sh
 python -m venv .venv          # if not already present
 .venv/bin/pip install -r requirements.txt
-DATA_URL=... ./scripts/fetch_data.sh  # see "Data" above
+./scripts/fetch_data.sh         # see "Data" above (needs DATA_URL in .env)
 .venv/bin/python preprocess.py   # builds cache/ from processed/ (~1 min, once)
 .venv/bin/python app.py          # serves on http://127.0.0.1:8050
 ```
@@ -78,7 +68,7 @@ same as local dev) — set it as a build-time environment variable in Coolify,
 or pass it to compose:
 
 ```sh
-DATA_URL=https://<minio-host>/<bucket>/processed-app.tar.gz docker compose build
+DATA_URL=https://pub-<hash>.r2.dev/processed-app.tar.gz docker compose build
 ```
 
 ## How it works

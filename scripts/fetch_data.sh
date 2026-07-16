@@ -7,6 +7,7 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+[ -f .env ] && { set -a; source .env; set +a; }
 
 : "${DATA_URL:?Set DATA_URL to the processed-app.tar.gz URL (see readme.md 'Data' section)}"
 
