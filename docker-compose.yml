@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        DATA_URL: ${DATA_URL}
     ports:
       - "8050:8050"
     restart: unless-stopped
