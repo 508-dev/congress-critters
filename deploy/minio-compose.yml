@@ -1,0 +1,35 @@
+# Self-hosted MinIO (S3-compatible object storage) for the processed-data
+# tarballs, since it's not in Coolify's one-click template list.
+#
+# In Coolify: New Resource -> Docker Compose (Empty) -> paste this file.
+# Then, before deploying, set MINIO_ROOT_USER / MINIO_ROOT_PASSWORD as
+# Coolify environment variables for this resource (don't hardcode them here).
+#
+# After it's running:
+#   1. Assign a domain to port 9000 in Coolify's "Domains" tab for this
+#      resource -- this becomes MINIO_ENDPOINT (the S3 API, used for both
+#      uploads via scripts/upload_data.sh and public downloads via DATA_URL).
+#   2. Port 9001 is the admin console (login with the root user/password
+#      above). Only expose it if you need web-UI access; it doesn't need to
+#      be public for the app to work.
+#   3. In the console, create a bucket (e.g. "congresscritters-data") and
+#      set its anonymous access policy to read-only -- see readme.md's
+#      "Data" section for the exact policy JSON.
+#   4. Create an access key (Console -> Access Keys) for scripts/upload_data.sh;
+#      keep uploads authenticated even though downloads are public.
+services:
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+
+volumes:
+  minio-data:

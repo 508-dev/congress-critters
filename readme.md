@@ -26,6 +26,39 @@ To publish a new version of the data (maintainers only): regenerate the
 tarball and run `scripts/upload_data.sh`, which needs `MINIO_ENDPOINT`,
 `MINIO_BUCKET`, and MinIO access-key env vars set — see the script header.
 
+### Standing up MinIO (maintainers only, one-time)
+
+MinIO isn't in Coolify's one-click template list, but it's a plain Docker
+image, so: in Coolify, **New Resource → Docker Compose (Empty)**, paste in
+`deploy/minio-compose.yml`, and set `MINIO_ROOT_USER` /
+`MINIO_ROOT_PASSWORD` as Coolify env vars for that resource before deploying
+(see the file's header comment for the full walkthrough, including assigning
+a domain to port 9000).
+
+Once it's running, create a bucket (e.g. `congresscritters-data`) in the
+MinIO console and set its anonymous access policy to **read-only** — download
+this JSON as the bucket's custom policy (Console → bucket → Access Policy →
+Custom), substituting the bucket name:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {"AWS": ["*"]},
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::congresscritters-data/*"]
+    }
+  ]
+}
+```
+
+That allows anonymous `GET` (so `DATA_URL` fetches work with no
+credentials) but not listing, uploading, or deleting — uploads still require
+the access key you create in Console → Access Keys, used by
+`scripts/upload_data.sh`.
+
 ## Run
 
 ```sh
