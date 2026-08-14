@@ -1,9 +1,18 @@
 # CongressCritters
 
 Dash app visualizing relationships between US congresspeople and corporations
-as an interactive graph (stock trades, lobbying, campaign finance, district
-industry ties), plus supporting tabs for company financials, district
-economics, and committee membership.
+(stock trades, lobbying, campaign finance, district industry ties) across four
+tabs, styled with dash-bootstrap-components (Flatly theme):
+
+- **Relationship Graph** / **3D Graph** — the full network, filterable, with a
+  size/shape overview (node counts, biggest connections) so you don't have to
+  click around to get a sense of scale.
+- **Profile Explorer** — look up a politician or committee to see which
+  companies/sectors they're most connected to, or look up an industry/sector
+  to see which politicians are most connected to it.
+- **Trading Activity** — frequency and size stats for stock trades only (not
+  dollar totals — `Trade_Size_USD` is an ordinal 0-10 bucket), by politician/
+  committee or by company/industry/sector.
 
 ## Data
 
@@ -90,3 +99,9 @@ DATA_URL=https://pub-<hash>.r2.dev/processed-app.tar.gz docker compose build
   `assets/`, no CDN needed). Dash callbacks fill a `dcc.Store`; the clientside
   bridge in `assets/graph3d.js` feeds it to the WebGL scene and pushes
   node/link clicks back to the server-side detail panel.
+- **Profile Explorer** and **Trading Activity** are driven by aggregation
+  helpers in `graph_data.py` (`politician_profile`, `sector_profile`,
+  `trading_by_politician`, `trading_by_company`, `trading_sector_rollup`) that
+  roll the base edge table up by politician/committee or by company/sector —
+  same server-side-only pattern as the graph tabs, just aggregated instead of
+  capped.
