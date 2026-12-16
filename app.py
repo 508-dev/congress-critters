@@ -6,6 +6,10 @@ import plotly.express as px
 
 import graph_data as gd
 
+# Switches dash-cytoscape to its bundle that includes fcose, which spreads
+# big graphs out far better than the built-in cose.
+cyto.load_extra_layouts()
+
 app = Dash(
     __name__,
     title="CongressCritters",
@@ -20,6 +24,7 @@ server = app.server
 PARTY_COLORS = gd.PARTY_COLORS
 SECTOR_COLORS = gd.SECTOR_COLORS
 NEUTRAL_BAR = "#2c6fbb"  # single-hue sequential default for one-series bars
+BUY_COLOR, SELL_COLOR = "#27ae60", "#c0392b"
 
 # ── Small shared building blocks ──────────────────────────────────────────────
 def _control(label, component, width=None):
@@ -82,6 +87,17 @@ CANVAS_STYLE = {
     "border": "1px solid #dee2e6", "borderRadius": "8px",
 }
 
+# fcose with label-aware spacing: nodes spread evenly instead of piling up
+# around the hub companies (the built-in cose layout's failure mode here).
+GRAPH_LAYOUT = {
+    "name": "fcose", "animate": False, "quality": "default",
+    "nodeRepulsion": 12000, "idealEdgeLength": 90, "nodeSeparation": 120,
+    "gravity": 0.1, "gravityRange": 3.0,
+    "nodeDimensionsIncludeLabels": True, "packComponents": True,
+}
+
+LOD_HELP = "Big graphs hide their edges while zoomed out; zoom in (or untick) to see them."
+
 
 def graph_controls(p):
     """Filter controls shared by the 2D and 3D graph tabs; ids are prefixed
@@ -99,13 +115,17 @@ def graph_controls(p):
             _control("Party", dcc.Dropdown(["Democrat", "Republican", "Independent"], multi=True, id=f"{p}-party-dd")),
             _control("Chamber", dcc.Dropdown(["Both", "House", "Senate"], value="Both", clearable=False, id=f"{p}-chamber-dd")),
             _control("Company sector", dcc.Dropdown(gd.SECTOR_OPTIONS, multi=True, id=f"{p}-sector-dd")),
-            _control("Focus politician", dcc.Dropdown(gd.POLITICIAN_OPTIONS, id=f"{p}-politician-dd", placeholder="All")),
+            _control("Focus politicians", dcc.Dropdown(gd.POLITICIAN_OPTIONS, multi=True, id=f"{p}-politician-dd",
+                                                       placeholder="All — pick one or more to compare")),
             _control("Focus company", dcc.Dropdown(gd.COMPANY_OPTIONS, id=f"{p}-company-dd", placeholder="All")),
             _control("Min events", dcc.Input(type="number", value=1, min=1, id=f"{p}-minev-in",
                                              className="form-control")),
             _control("Max edges", dcc.Input(type="number", value=300, min=10, max=1500, step=10, id=f"{p}-maxedges-in",
                                             className="form-control")),
         ]),
+        html.Div(dcc.Checklist(
+            [{"label": " Hide edges when zoomed out", "value": "lod"}], value=["lod"], id=f"{p}-lod-cl",
+            inputClassName="me-1", labelClassName="small"), title=LOD_HELP),
         html.Div([
             html.Label("Years", className="small fw-bold text-muted mb-1"),
             dcc.RangeSlider(gd.YEAR_MIN, gd.YEAR_MAX, 1, value=[gd.YEAR_MIN, gd.YEAR_MAX],
@@ -169,13 +189,16 @@ def render_graph_tab():
         dbc.Row([
             dbc.Col(cyto.Cytoscape(
                 id="g-cyto",
-                layout={"name": "cose", "animate": False, "nodeRepulsion": 8000},
+                layout=GRAPH_LAYOUT,
                 stylesheet=GRAPH_STYLESHEET,
                 style=CANVAS_STYLE,
             ), lg=9),
             dbc.Col(html.Div(id="g-detail", className="border rounded p-3 bg-white shadow-sm"), lg=3),
         ], className="g-3"),
-        graph_legend(),
+        html.Div([
+            graph_legend(),
+            html.Div(id="g-lod-note", className="small text-muted fst-italic"),
+        ]),
         overview_panel("g"),
     ])
 
@@ -192,6 +215,7 @@ def render_graph3d_tab():
             graph_legend(),
             html.Span("  ·  Drag to orbit, scroll to zoom, click nodes/edges for details.",
                       className="small text-muted"),
+            html.Div(id="g3-lod-note", className="small text-muted fst-italic"),
         ]),
         overview_panel("g3"),
         dcc.Store(id="g3-data"),
@@ -200,8 +224,14 @@ def render_graph3d_tab():
     ])
 
 
-# ── Profile tab: politician/committee <-> industry/sector ────────────────────
+# ── Profile tab: politicians/committee <-> company/industry/sector ───────────
 PROFILE_ETYPES_DEFAULT = list(gd.ETYPE_LABELS.keys())
+
+# Trade_Size_USD buckets as disclosed (upstream size_map); 0 = not mapped.
+SIZE_BUCKETS = {
+    0: "unknown", 1: "$1K–15K", 2: "$15K–50K", 3: "$50K–100K", 4: "$100K–250K", 5: "$250K–500K",
+    6: "$500K–1M", 7: "$1M–5M", 8: "$5M–25M", 9: "$25M–50M", 10: "over $50M",
+}
 
 
 def render_profile_tab():
@@ -211,8 +241,8 @@ def render_profile_tab():
                 id="prof-mode", inline=True, value="politician", className="mb-3",
                 inputClassName="me-1", labelClassName="me-4 fw-bold",
                 options=[
-                    {"label": " Look up a politician / committee", "value": "politician"},
-                    {"label": " Look up an industry / sector", "value": "sector"},
+                    {"label": " Look up politicians / a committee", "value": "politician"},
+                    {"label": " Look up a company / industry / sector", "value": "sector"},
                 ],
             ),
             dbc.Row([
@@ -223,12 +253,15 @@ def render_profile_tab():
                         options=[{"label": " By politician", "value": "politician"},
                                  {"label": " By committee", "value": "committee"}],
                     ),
-                    dcc.Dropdown(gd.POLITICIAN_OPTIONS, id="prof-politician-dd", placeholder="Choose a politician…"),
+                    dcc.Dropdown(gd.POLITICIAN_OPTIONS, id="prof-politician-dd", multi=True,
+                                 placeholder="Choose one or more politicians…"),
                     dcc.Dropdown(gd.COMMITTEE_OPTIONS, id="prof-committee-dd", placeholder="Choose a committee…",
-                                style={"display": "none"}),
+                                 style={"display": "none"}),
                 ]), id="prof-person-col", xs=12, lg=6),
                 dbc.Col(html.Div([
-                    dcc.Dropdown(gd.SECTOR_OPTIONS, id="prof-sector-dd", placeholder="Choose a sector…", className="mb-2"),
+                    dcc.Dropdown(gd.COMPANY_OPTIONS, id="prof-company-dd", className="mb-2",
+                                 placeholder="Choose a company (shows its trade timeline)…"),
+                    dcc.Dropdown(gd.SECTOR_OPTIONS, id="prof-sector-dd", placeholder="…or a sector", className="mb-2"),
                     dcc.Dropdown(gd.INDUSTRY_OPTIONS, id="prof-industry-dd", placeholder="…or narrow to an industry"),
                 ]), id="prof-sector-col", xs=12, lg=6, style={"display": "none"}),
             ], className="mb-2"),
@@ -264,7 +297,104 @@ def profile_bar(df, x, y, color=None, color_map=None, title=""):
     )
     if not color:
         fig.update_traces(marker_color=NEUTRAL_BAR)
+    # Keep the ranking order when bars are split into one trace per color
+    # (otherwise plotly groups them by party/sector instead of by size).
+    fig.update_yaxes(categoryorder="array", categoryarray=df[y].iloc[::-1].tolist())
     return fig
+
+
+def _graph(fig):
+    return dcc.Graph(figure=fig, config={"displayModeBar": False})
+
+
+def _section_title(text):
+    return html.H5(text, className="mt-4 mb-2 border-bottom pb-1")
+
+
+def by_year_section(by_year, counterparty_label, most_label):
+    """'Activity by year': trades per year (stacked), structural relationships
+    active per year, and the same numbers as an explicit year-by-year table."""
+    if not by_year:
+        return empty_state("No activity in the selected years.")
+    table = by_year["table"]
+    group_col = by_year["group_col"]
+    struct_cols = by_year["structural_cols"]
+
+    charts = []
+    if by_year["has_trades"]:
+        color_map = {"Sector": SECTOR_COLORS, "Party": PARTY_COLORS}.get(group_col)
+        group_label = {"Name": "politician"}.get(group_col, group_col.lower())
+        # Comparing politicians: a palette without party red/blue, so colors
+        # don't read as party affiliation.
+        fig = px.bar(by_year["trades_by_group"], x="year", y="trades", color=group_col,
+                     color_discrete_map=color_map, color_discrete_sequence=px.colors.qualitative.Dark2,
+                     title=f"Trades per year, by {group_label}")
+        fig.update_layout(barmode="stack", legend_title=None, yaxis_title="Trades")
+        charts.append(fig)
+    if struct_cols:
+        label_colors = {gd.ETYPE_LABELS[et]: c for et, c in gd.ETYPE_COLORS.items()}
+        long = table.melt(id_vars="year", value_vars=struct_cols, var_name="Relationship", value_name="Active")
+        fig = px.line(long, x="year", y="Active", color="Relationship", markers=True,
+                      color_discrete_map=label_colors, title="Relationships active each year")
+        fig.update_layout(legend_title=None, yaxis_title="Active relationships", yaxis_rangemode="tozero")
+        charts.append(fig)
+    years = (table["year"].min() - 0.5, table["year"].max() + 0.5)  # same span on both charts
+    for fig in charts:
+        fig.update_layout(height=360, margin=dict(l=10, r=10, t=40, b=10), plot_bgcolor="white",
+                          xaxis_title=None, xaxis_dtick=1, xaxis_range=years,
+                          legend=dict(orientation="h", y=-0.15))
+
+    cols = {"year": "Year"}
+    if by_year["has_trades"]:
+        cols.update({"trades": "Trades", "buys": "Buys", "sells": "Sells",
+                     "counterparties": counterparty_label, "most_traded": most_label})
+    cols.update({c: f"{c} (active)" for c in struct_cols})
+    tbl = dbc.Table.from_dataframe(
+        table[list(cols)].rename(columns=cols).sort_values("Year", ascending=False),
+        striped=True, bordered=False, hover=True, size="sm", responsive=True,
+    )
+
+    notes = []
+    if by_year["has_trades"]:
+        notes.append("Trades are counted in the year they were made.")
+    if struct_cols:
+        notes.append("Lobbying, campaign finance and district-industry ties are only recorded with the "
+                     "date each relationship was first and last seen, so those columns count relationships "
+                     "active in that year, not individual events.")
+    return html.Div([
+        dbc.Row([dbc.Col(_graph(f), lg=12 // len(charts)) for f in charts], className="g-3") if charts else "",
+        html.Div(" ".join(notes), className="small text-muted fst-italic mt-1 mb-2"),
+        tbl,
+    ])
+
+
+def company_timeline(timeline, n_traders):
+    """Each trade in the company's stock as a point on its date, one row per
+    politician (the most active traders, busiest at the top)."""
+    df = timeline.assign(
+        Trade=timeline["buy"].map({1: "Buy", 0: "Sell"}),
+        Size=timeline["size_bucket"].round().astype(int).map(SIZE_BUCKETS),
+        marker=timeline["size_bucket"].clip(lower=1),
+    )
+    order = df["Name"].value_counts().index.tolist()
+    fig = px.scatter(
+        df, x="time", y="Name", color="Trade", symbol="Trade", size="marker", size_max=11,
+        color_discrete_map={"Buy": BUY_COLOR, "Sell": SELL_COLOR},
+        symbol_map={"Buy": "triangle-up", "Sell": "triangle-down"},
+        category_orders={"Name": order},
+        hover_data={"time": "|%Y-%m-%d", "Size": True, "Party": True, "marker": False},
+        title=(f"Trade timeline — {len(order)} most active of {n_traders:,} traders"
+               if n_traders > len(order) else "Trade timeline"),
+    )
+    fig.update_traces(marker=dict(opacity=0.75, line=dict(width=0)))
+    fig.update_layout(height=max(300, 30 * len(order) + 120), margin=dict(l=10, r=10, t=40, b=10),
+                      plot_bgcolor="white", xaxis_title=None, yaxis_title=None, legend_title=None,
+                      xaxis=dict(showgrid=True, gridcolor="#eee"), yaxis=dict(showgrid=True, gridcolor="#f3f3f3"))
+    return html.Div([
+        _graph(fig),
+        html.Div("Marker size follows the disclosed trade-size bucket (a range, not an exact amount).",
+                 className="small text-muted fst-italic"),
+    ])
 
 
 def render_politician_profile(p):
@@ -290,8 +420,7 @@ def render_politician_profile(p):
     comp_fig = profile_bar(comp, "event_count", "Company", title="Top companies by connection strength")
 
     table = dbc.Table.from_dataframe(
-        comp.rename(columns={"Company": "Company", "Sector": "Sector", "Industry": "Industry",
-                             "event_count": "Events", "types": "Via"})
+        comp.rename(columns={"event_count": "Events", "types": "Via"})
         [["Company", "Sector", "Industry", "Events", "Via"]],
         striped=True, bordered=False, hover=True, size="sm", responsive=True,
     )
@@ -300,11 +429,13 @@ def render_politician_profile(p):
         header,
         dbc.CardBody([
             tiles,
+            _section_title("Activity by year"),
+            by_year_section(p["by_year"], counterparty_label="Companies traded", most_label="Most traded (trades)"),
+            _section_title("Most connected companies"),
             dbc.Row([
-                dbc.Col(dcc.Graph(figure=comp_fig, config={"displayModeBar": False}), lg=7),
-                dbc.Col(dcc.Graph(figure=sec_fig, config={"displayModeBar": False}), lg=5),
+                dbc.Col(_graph(comp_fig), lg=7),
+                dbc.Col(_graph(sec_fig), lg=5),
             ], className="g-3"),
-            html.Div("Top companies", className="fw-bold mt-3 mb-1"),
             table,
         ]),
     ], className="shadow-sm")
@@ -320,7 +451,9 @@ def render_sector_profile(s):
     tiles = dbc.Row([
         dbc.Col(stat_tile(_fmt(s["total_events"]), "Total relationship events"), md=4, className="mb-2"),
         dbc.Col(stat_tile(_fmt(s["n_politicians"]), "Politicians connected to"), md=4, className="mb-2"),
-        dbc.Col(stat_tile(_fmt(s["n_companies"]), "Companies involved"), md=4, className="mb-2"),
+        dbc.Col(stat_tile(_fmt(s["n_traders"]), "Politicians who traded it")
+                if s["timeline"] is not None else
+                stat_tile(_fmt(s["n_companies"]), "Companies involved"), md=4, className="mb-2"),
     ], className="g-2 mb-3")
 
     party_fig = px.pie(s["party_breakdown"], names="Party", values="event_count", hole=0.45,
@@ -332,21 +465,27 @@ def render_sector_profile(s):
                           title="Top politicians by connection strength")
 
     table = dbc.Table.from_dataframe(
-        pol.rename(columns={"Name": "Name", "Party": "Party", "State": "State", "Chamber": "Chamber",
-                            "event_count": "Events", "types": "Via"})
+        pol.rename(columns={"event_count": "Events", "types": "Via"})
         [["Name", "Party", "State", "Chamber", "Events", "Via"]],
         striped=True, bordered=False, hover=True, size="sm", responsive=True,
     )
+
+    timeline = []
+    if s["timeline"] is not None:
+        timeline = [_section_title("Timeline"), company_timeline(s["timeline"], s["n_traders"])]
 
     return dbc.Card([
         header,
         dbc.CardBody([
             tiles,
+            *timeline,
+            _section_title("Activity by year"),
+            by_year_section(s["by_year"], counterparty_label="Politicians trading", most_label="Most active traders"),
+            _section_title("Most connected politicians"),
             dbc.Row([
-                dbc.Col(dcc.Graph(figure=pol_fig, config={"displayModeBar": False}), lg=7),
-                dbc.Col(dcc.Graph(figure=party_fig, config={"displayModeBar": False}), lg=5),
+                dbc.Col(_graph(pol_fig), lg=7),
+                dbc.Col(_graph(party_fig), lg=5),
             ], className="g-3"),
-            html.Div("Top politicians", className="fw-bold mt-3 mb-1"),
             table,
         ]),
     ], className="shadow-sm")
@@ -589,6 +728,16 @@ def update_graph(methodology, etypes, *rest):
     return elements, stats, render_overview(overview)
 
 
+# Level of detail for the 2D graph (assets/graph2d.js): drops the edges from
+# the stylesheet while a big graph is zoomed out, entirely in the browser.
+clientside_callback(
+    ClientsideFunction(namespace="graph2d", function_name="lod"),
+    Output("g-cyto", "stylesheet"), Output("g-lod-note", "children"),
+    Input("g-cyto", "extent"), Input("g-lod-cl", "value"), Input("g-cyto", "elements"),
+    State("g-cyto", "stylesheet"),
+)
+
+
 @callback(
     Output("g-detail", "children"),
     Input("g-cyto", "tapNodeData"),
@@ -614,7 +763,7 @@ def focus_node(n_clicks, node):
     if not n_clicks or not node:
         return no_update, no_update
     if node["kind"] == "politician":
-        return node["bioguide"], None
+        return [node["bioguide"]], None
     return None, node["ticker"]
 
 
@@ -634,6 +783,7 @@ clientside_callback(
     ClientsideFunction(namespace="graph3d", function_name="update"),
     Output("g3-mounted", "children"),
     Input("g3-data", "data"),
+    Input("g3-lod-cl", "value"),
 )
 
 
@@ -658,7 +808,7 @@ def focus_node3d(n_clicks, tapped):
         return no_update, no_update
     node = tapped["data"]
     if node["kind"] == "politician":
-        return node["bioguide"], None
+        return [node["bioguide"]], None
     return None, node["ticker"]
 
 
@@ -697,30 +847,32 @@ def narrow_profile_industries(sector):
     Input("prof-search-kind", "value"),
     Input("prof-politician-dd", "value"),
     Input("prof-committee-dd", "value"),
+    Input("prof-company-dd", "value"),
     Input("prof-sector-dd", "value"),
     Input("prof-industry-dd", "value"),
     Input("prof-etypes-cl", "value"),
     Input("prof-years-sl", "value"),
     Input("prof-topn-in", "value"),
 )
-def update_profile(mode, search_kind, politician, committee, sector, industry, etypes, years, top_n):
+def update_profile(mode, search_kind, politicians, committee, company, sector, industry, etypes, years, top_n):
     if not etypes:
         return empty_state("Select at least one relationship type.")
     top_n = top_n or 15
 
     if mode == "politician":
-        if search_kind == "politician" and politician:
-            result = gd.politician_profile(bioguide=politician, edge_types=etypes, year_range=years, top_n=top_n)
+        if search_kind == "politician" and politicians:
+            result = gd.politician_profile(bioguides=politicians, edge_types=etypes, year_range=years, top_n=top_n)
         elif search_kind == "committee" and committee:
             result = gd.politician_profile(committee=committee, edge_types=etypes, year_range=years, top_n=top_n)
         else:
-            return empty_state("Choose a politician or committee above.")
+            return empty_state("Choose one or more politicians, or a committee, above.")
         return render_politician_profile(result) if result else empty_state()
 
-    if industry or sector:
-        result = gd.sector_profile(sector=sector, industry=industry, edge_types=etypes, year_range=years, top_n=top_n)
+    if company or industry or sector:
+        result = gd.sector_profile(sector=sector, industry=industry, ticker=company,
+                                   edge_types=etypes, year_range=years, top_n=top_n)
         return render_sector_profile(result) if result else empty_state()
-    return empty_state("Choose a sector or industry above.")
+    return empty_state("Choose a company, sector or industry above.")
 
 
 # ── Trading Activity tab callbacks ────────────────────────────────────────────
