@@ -1,9 +1,16 @@
 """Build the cache/ directory the app serves from.
 
-Aggregates the raw edge parquets (one row per event) into one row per
-(politician, company, edge type) pair, and extracts small node-metadata
-lookup tables from the 83MB ml_dataset CSV so the app never touches the
-large raw files at request time.
+Aggregates the raw edge parquets into one row per (politician, company, edge
+type) pair, keeps the individual stock trades (with their dates) for the
+by-year and timeline views, and extracts small node-metadata lookup tables
+from the 83MB ml_dataset CSV so the app never touches the large raw files at
+request time.
+
+Only trades carry real per-event dates. Upstream (temporal_data.py,
+collapse_structural) collapses lobbying / campaign finance / district-industry
+edges to one row per pair *before* writing these parquets, keeping just the
+earliest ('time') and latest ('last_seen') event, so the most those types can
+say about any given year is whether the relationship was active then.
 
 Run directly (python preprocess.py) or let app.py invoke it on first start.
 """
@@ -74,6 +81,25 @@ def aggregate_edges(variant_dir: Path, merged: bool) -> pd.DataFrame:
     return edges
 
 
+def trade_events(variant_dir: Path, merged: bool) -> pd.DataFrame:
+    """One row per stock trade (src, dst, time, buy, size bucket), kept
+    un-aggregated so year-range filters count actual trades in range and the
+    company timeline can plot each trade on its date."""
+    cols = ["src", "dst", "time", "Transaction", "Trade_Size_USD"]
+    if merged:
+        cols += MERGED_FLAG_COLS
+    df = pd.read_parquet(variant_dir / "edges_trades.parquet", columns=cols)
+    df = df.dropna(subset=["src", "dst", "time"])
+    df = df.rename(columns={"Transaction": "buy", "Trade_Size_USD": "size_bucket"})
+    # Transaction: 1 = purchase, 0 = sale (same mapping aggregate_edges uses).
+    df["buy"] = df["buy"].fillna(0).astype("int8")
+    df["size_bucket"] = df["size_bucket"].astype("float32")
+    df["year"] = df["time"].dt.year.astype("int16")
+    for c in MERGED_FLAG_COLS if merged else ():
+        df[c] = df[c].astype("float32")
+    return df.sort_values("time", ignore_index=True)
+
+
 def build_node_lookups(edges: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     usecols = [
         "BioGuideID", "Name", "Party", "State", "Chamber", "Committees",
@@ -140,6 +166,8 @@ def build_node_lookups(edges: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
 def build(force: bool = False) -> None:
     CACHE.mkdir(exist_ok=True)
     outputs = [CACHE / f"edges_{v}.parquet" for v in VARIANTS] + [
+        CACHE / f"trades_{v}.parquet" for v in VARIANTS
+    ] + [
         CACHE / "nodes_politicians.parquet",
         CACHE / "nodes_companies.parquet",
     ]
@@ -149,10 +177,14 @@ def build(force: bool = False) -> None:
 
     base_edges = pd.DataFrame()
     for variant, dirname in VARIANTS.items():
+        merged = variant == "merged"
         print(f"aggregating {dirname} ...")
-        edges = aggregate_edges(PROCESSED / dirname, merged=(variant == "merged"))
+        edges = aggregate_edges(PROCESSED / dirname, merged=merged)
         edges.to_parquet(CACHE / f"edges_{variant}.parquet", index=False)
         print(f"  {len(edges):,} aggregated edges -> cache/edges_{variant}.parquet")
+        trades = trade_events(PROCESSED / dirname, merged=merged)
+        trades.to_parquet(CACHE / f"trades_{variant}.parquet", index=False)
+        print(f"  {len(trades):,} trade events -> cache/trades_{variant}.parquet")
         if variant == "base":
             base_edges = edges
 

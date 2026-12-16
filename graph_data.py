@@ -5,8 +5,10 @@ element list returned by get_subgraph() is sent to the browser, so views
 are always filtered and capped.
 """
 
+from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 import preprocess
@@ -15,7 +17,14 @@ preprocess.build()
 
 CACHE = Path(__file__).parent / "cache"
 
-EDGES = {v: pd.read_parquet(CACHE / f"edges_{v}.parquet") for v in ("base", "merged")}
+EDGES = {v: pd.read_parquet(CACHE / f"edges_{v}.parquet") for v in preprocess.VARIANTS}
+# Lobbying / campaign finance / district-industry pairs. Upstream collapses
+# these to one row per pair (first + last seen), so a year filter can only ask
+# "was this relationship active in the range?" — see _active_in().
+STRUCTURAL = {v: df[df["etype"] != "trade"] for v, df in EDGES.items()}
+# Individual stock trades with real dates: year filters count actual trades
+# in range (trade_pairs), and the by-year / timeline views read these directly.
+TRADES = {v: pd.read_parquet(CACHE / f"trades_{v}.parquet") for v in preprocess.VARIANTS}
 POLITICIANS = pd.read_parquet(CACHE / "nodes_politicians.parquet").set_index("BioGuideID")
 COMPANIES = pd.read_parquet(CACHE / "nodes_companies.parquet").set_index("Ticker")
 
@@ -94,6 +103,77 @@ def _weight_desc(row) -> str:
     return f"geo weight {row.weight:.0f}"
 
 
+def _as_list(value):
+    """Dropdowns hand back None, a single value, or a list (multi=True)."""
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else list(value)
+
+
+def _active_in(df, year_range):
+    """Structural pairs whose first..last-seen span overlaps the year range."""
+    if not year_range:
+        return df
+    return df[(df["last_year"] >= year_range[0]) & (df["first_year"] <= year_range[1])]
+
+
+def trades_in_range(methodology="base", year_range=None):
+    """Individual trades dated inside the year range (inclusive)."""
+    df = TRADES[methodology]
+    if year_range:
+        df = df[df["year"].between(year_range[0], year_range[1])]
+    return df
+
+
+@lru_cache(maxsize=32)
+def _trade_pairs(methodology, y0, y1):
+    ev = trades_in_range(methodology, (y0, y1) if y0 is not None else None)
+    agg = {
+        "event_count": ("time", "size"),
+        "buys": ("buy", "sum"),
+        "size_sum": ("size_bucket", "sum"),
+        "first_time": ("time", "min"),
+        "last_time": ("time", "max"),
+    }
+    if methodology == "merged":
+        for c in preprocess.MERGED_FLAG_COLS:
+            agg[c] = (c, "max")
+    g = ev.groupby(["src", "dst"], sort=False).agg(**agg).reset_index()
+    g["sells"] = g["event_count"] - g["buys"]
+    g["avg_size_bucket"] = g["size_sum"] / g["event_count"]
+    # Same conventions as preprocess.aggregate_edges: trades rank by count,
+    # and the percentile is within trades (here: within trades in range).
+    g["weight"] = g["event_count"].astype("float64")
+    g["etype"] = "trade"
+    g["weight_pct"] = g["weight"].rank(pct=True)
+    g["first_year"] = g["first_time"].dt.year.astype("int16")
+    g["last_year"] = g["last_time"].dt.year.astype("int16")
+    return g.drop(columns=["size_sum"])
+
+
+def trade_pairs(methodology="base", year_range=None):
+    """Trades rolled up to one row per (politician, company), counting only
+    trades dated inside year_range. Same columns as the trade rows in EDGES.
+    Cached per (methodology, range); callers must not mutate the result."""
+    y0, y1 = (int(year_range[0]), int(year_range[1])) if year_range else (None, None)
+    return _trade_pairs(methodology, y0, y1)
+
+
+def edges_in_range(methodology="base", edge_types=tuple(ETYPE_LABELS), year_range=None):
+    """Pair-level edges for the selected types: trades counted within the
+    range, structural relationships kept if active at any point in it."""
+    parts = []
+    structural = [t for t in edge_types if t != "trade"]
+    if structural:
+        s = STRUCTURAL[methodology]
+        parts.append(_active_in(s[s["etype"].isin(structural)], year_range))
+    if "trade" in edge_types:
+        parts.append(trade_pairs(methodology, year_range))
+    if not parts:
+        return EDGES[methodology].iloc[0:0]
+    return pd.concat(parts, ignore_index=True) if len(parts) > 1 else parts[0]
+
+
 def _filter_edges(
     methodology="base",
     edge_types=("trade", "campaign_finance"),
@@ -107,11 +187,8 @@ def _filter_edges(
     min_events=1,
     max_edges=300,
 ):
-    df = EDGES[methodology]
-    df = df[df["etype"].isin(edge_types)]
+    df = edges_in_range(methodology, edge_types, year_range)
 
-    if year_range:
-        df = df[(df["last_year"] >= year_range[0]) & (df["first_year"] <= year_range[1])]
     if min_events > 1:
         df = df[df["event_count"] >= min_events]
 
@@ -127,9 +204,11 @@ def _filter_edges(
     if sectors:
         df = df[df["dst"].isin(COMPANIES[COMPANIES["Sector"].isin(sectors)].index)]
 
-    # Focus mode: ego network around an explicit selection.
-    if politician:
-        df = df[df["src"] == politician]
+    # Focus mode: ego network around an explicit selection (one or more
+    # politicians, so their networks can be compared side by side).
+    politicians = _as_list(politician)
+    if politicians:
+        df = df[df["src"].isin(politicians)]
     if company:
         df = df[df["dst"] == company]
 
@@ -279,39 +358,124 @@ def top_relationships(df, n=5):
     return out
 
 
-# ── Profile tab: politician/committee <-> industry/sector ────────────────────
-# Both directions of "who is this connected to" share the same shape: filter
-# the base edge table down to one side's population, then roll the other
-# side up by company and by sector. Cross-modality methodology doesn't
-# change these counts (only the merged dataset's extra flag columns do), so
-# profiles always read from the base edge table.
-_BASE_EDGES = EDGES["base"]
+# ── Profile tab: politician/committee <-> company/industry/sector ────────────
+# Both directions of "who is this connected to" share the same shape: narrow
+# the pair-level edges down to one side's population, then roll the other
+# side up by company and by sector. Cross-modality methodology doesn't change
+# these counts (only the merged dataset's extra flag columns do), so profiles
+# always read from the base tables.
+#
+# "Events" keeps its graph-tab meaning: trades are counted individually (only
+# those dated inside the year range); each structural relationship counts once.
 
 
-def _profile_edges(edge_types, year_range):
-    df = _BASE_EDGES
-    if edge_types:
-        df = df[df["etype"].isin(edge_types)]
-    if year_range:
-        df = df[(df["last_year"] >= year_range[0]) & (df["first_year"] <= year_range[1])]
-    return df
+def _profile_pairs(edge_types, year_range):
+    return edges_in_range("base", edge_types or tuple(ETYPE_LABELS), year_range)
 
 
-def politician_profile(bioguide=None, committee=None, edge_types=None, year_range=None, top_n=15):
-    """Companies/sectors a politician (or every member of a committee) is
-    most connected to, across the selected relationship types."""
-    df = _profile_edges(edge_types, year_range)
+def _profile_trades(edge_types, year_range):
+    if edge_types and "trade" not in edge_types:
+        return TRADES["base"].iloc[0:0]
+    return trades_in_range("base", year_range)
+
+
+def _short(name, n=28):
+    name = str(name)
+    return name if len(name) <= n else name[: n - 1] + "…"
+
+
+def _year_span(year_range, trades, structural):
+    """Years for a by-year view: the selected range, trimmed to the years the
+    selection actually has any activity in."""
+    lo, hi = year_range or (YEAR_MIN, YEAR_MAX)
+    firsts, lasts = [], []
+    if not trades.empty:
+        firsts.append(int(trades["year"].min()))
+        lasts.append(int(trades["year"].max()))
+    if not structural.empty:
+        firsts.append(int(structural["first_year"].min()))
+        lasts.append(int(structural["last_year"].max()))
+    if not firsts:
+        return []
+    return list(range(max(lo, min(firsts)), min(hi, max(lasts)) + 1))
+
+
+def activity_by_year(trades, structural, structural_types, year_range, other_name, group_col):
+    """Year-by-year activity for one profile selection.
+
+    trades     -- individual trades already narrowed to the selection, with an
+                  `other_name` column (the counterparty to list per year) and a
+                  `group_col` column (what to stack the per-year bars by).
+    structural -- structural pairs (first_year/last_year) for the selection.
+
+    Trades are real per-year counts. Structural relationships only have first
+    and last-seen dates, so for those the table counts relationships *active*
+    in each year (first_year <= year <= last_year), not events.
+    """
+    years = _year_span(year_range, trades, structural)
+    if not years:
+        return None
+    table = pd.DataFrame(index=pd.Index(years, name="year"))
+
+    if not trades.empty:
+        per_year = trades.groupby("year").agg(
+            trades=("time", "size"), buys=("buy", "sum"), counterparties=(other_name, "nunique"))
+        per_year["sells"] = per_year["trades"] - per_year["buys"]
+        top = trades.groupby(["year", other_name]).size().rename("n").reset_index()
+        top = top.sort_values(["year", "n"], ascending=[True, False]).groupby("year").head(3)
+        top["s"] = top[other_name].map(_short) + " (" + top["n"].astype(str) + ")"
+        per_year["most_traded"] = top.groupby("year")["s"].agg(", ".join)
+        table = table.join(per_year)
+        by_group = trades.groupby(["year", group_col]).size().rename("trades").reset_index()
+    else:
+        by_group = pd.DataFrame(columns=["year", group_col, "trades"])
+
+    for col in ("trades", "buys", "sells", "counterparties"):
+        table[col] = table[col].fillna(0).astype(int) if col in table else 0
+    table["most_traded"] = table["most_traded"].fillna("") if "most_traded" in table else ""
+
+    structural_cols = []
+    for et in structural_types:
+        s = structural[structural["etype"] == et]
+        first, last = s["first_year"].to_numpy(), s["last_year"].to_numpy()
+        label = ETYPE_LABELS[et]
+        table[label] = [int(np.count_nonzero((first <= y) & (last >= y))) for y in years]
+        structural_cols.append(label)
+
+    return {
+        "table": table.reset_index(),
+        "trades_by_group": by_group,
+        "group_col": group_col,
+        "structural_cols": structural_cols,
+        "has_trades": not trades.empty,
+    }
+
+
+def _structural_types(edge_types):
+    return [t for t in (edge_types or ETYPE_LABELS) if t != "trade"]
+
+
+def politician_profile(bioguides=None, committee=None, edge_types=None, year_range=None, top_n=15):
+    """Companies/sectors one or more politicians (or every member of a
+    committee) are most connected to, plus their activity year by year."""
     if committee:
         members = set(COMMITTEE_MEMBERS.get(committee, []))
-        df = df[df["src"].isin(members)]
         label, subtitle = committee, f"Committee — {len(members):,} members"
-    elif bioguide and bioguide in POLITICIANS.index:
-        df = df[df["src"] == bioguide]
-        p = POLITICIANS.loc[bioguide]
-        label, subtitle = p["Name"], f"{p['Party']} — {p['State']} ({p['Chamber']})"
     else:
-        return None
+        ids = [b for b in _as_list(bioguides) if b in POLITICIANS.index]
+        if not ids:
+            return None
+        members = set(ids)
+        if len(ids) == 1:
+            p = POLITICIANS.loc[ids[0]]
+            label, subtitle = p["Name"], f"{p['Party']} — {p['State']} ({p['Chamber']})"
+        else:
+            names = POLITICIANS.loc[ids, "Name"].tolist()
+            label = f"{len(ids)} politicians"
+            subtitle = ", ".join(names[:6]) + (f" + {len(names) - 6} more" if len(names) > 6 else "")
 
+    df = _profile_pairs(edge_types, year_range)
+    df = df[df["src"].isin(members)]
     if df.empty:
         return {"label": label, "subtitle": subtitle, "empty": True}
 
@@ -329,6 +493,16 @@ def politician_profile(bioguide=None, committee=None, edge_types=None, year_rang
         .reset_index().sort_values("event_count", ascending=False)
     )
 
+    trades = _profile_trades(edge_types, year_range)
+    trades = trades[trades["src"].isin(members)]
+    trades = (trades.merge(COMPANIES[["Company", "Sector"]], left_on="dst", right_index=True, how="left")
+                    .merge(POLITICIANS[["Name"]], left_on="src", right_index=True, how="left"))
+    # Several named politicians: stack each year's trades by who made them,
+    # so they can be compared. One person or a committee: by sector traded.
+    group_col = "Name" if not committee and len(members) > 1 else "Sector"
+    by_year = activity_by_year(trades, df[df["etype"] != "trade"], _structural_types(edge_types),
+                               year_range, other_name="Company", group_col=group_col)
+
     return {
         "label": label, "subtitle": subtitle, "empty": False,
         "total_events": int(df["event_count"].sum()),
@@ -336,12 +510,18 @@ def politician_profile(bioguide=None, committee=None, edge_types=None, year_rang
         "n_sectors": int(by_sector.shape[0]),
         "top_companies": by_company.head(top_n),
         "sector_breakdown": by_sector,
+        "by_year": by_year,
     }
 
 
-def sector_profile(sector=None, industry=None, edge_types=None, year_range=None, top_n=15):
-    """Politicians a sector/industry's companies are most connected to."""
-    if industry:
+def sector_profile(sector=None, industry=None, ticker=None, edge_types=None, year_range=None, top_n=15):
+    """Politicians a company / industry / sector is most connected to, plus
+    activity year by year; for a single company, also a trade timeline."""
+    if ticker and ticker in COMPANIES.index:
+        c = COMPANIES.loc[ticker]
+        tickers = pd.Index([ticker])
+        label, subtitle = c["Company"], f"{ticker} — {c['Sector']} / {c['Industry']}"
+    elif industry:
         tickers = COMPANIES[COMPANIES["Industry"] == industry].index
         label, subtitle = industry, f"Industry — {len(tickers):,} companies"
     elif sector:
@@ -350,7 +530,7 @@ def sector_profile(sector=None, industry=None, edge_types=None, year_range=None,
     else:
         return None
 
-    df = _profile_edges(edge_types, year_range)
+    df = _profile_pairs(edge_types, year_range)
     df = df[df["dst"].isin(tickers)]
     if df.empty:
         return {"label": label, "subtitle": subtitle, "empty": True}
@@ -367,6 +547,19 @@ def sector_profile(sector=None, industry=None, edge_types=None, year_range=None,
     by_party = pol.groupby("Party", sort=False)["event_count"].sum().reset_index().sort_values("event_count", ascending=False)
     by_chamber = pol.groupby("Chamber", sort=False)["event_count"].sum().reset_index().sort_values("event_count", ascending=False)
 
+    trades = _profile_trades(edge_types, year_range)
+    trades = trades[trades["dst"].isin(tickers)]
+    trades = trades.merge(POLITICIANS[["Name", "Party"]], left_on="src", right_index=True, how="left")
+    by_year = activity_by_year(trades, df[df["etype"] != "trade"], _structural_types(edge_types),
+                               year_range, other_name="Name", group_col="Party")
+
+    timeline = None
+    if ticker and not trades.empty:
+        # One row per trade for the company timeline, limited to the top_n
+        # most active traders so the y-axis stays readable.
+        top_traders = trades["src"].value_counts().head(top_n).index
+        timeline = trades[trades["src"].isin(top_traders)][["time", "Name", "Party", "buy", "size_bucket"]]
+
     return {
         "label": label, "subtitle": subtitle, "empty": False,
         "total_events": int(df["event_count"].sum()),
@@ -375,37 +568,37 @@ def sector_profile(sector=None, industry=None, edge_types=None, year_range=None,
         "top_politicians": by_pol.head(top_n),
         "party_breakdown": by_party,
         "chamber_breakdown": by_chamber,
+        "by_year": by_year,
+        "timeline": timeline,
+        "n_traders": int(trades["src"].nunique()),
     }
 
 
 # ── Trading Activity tab: frequency & size stats, not dollar totals ──────────
 # Trade_Size_USD is an ordinal 0-10 bucket, not a dollar amount (see
-# preprocess.py), so "size" below always means that bucket, weighted by
-# event count so a pair with 1 trade doesn't count as much as a pair with 50.
-_TRADES = _BASE_EDGES[_BASE_EDGES["etype"] == "trade"].copy()
-_TRADES["size_weighted"] = _TRADES["avg_size_bucket"] * _TRADES["event_count"]
+# preprocess.py), so "size" below always means the mean bucket across the
+# individual trades in range.
 
 
-def _trade_filter(df, year_range):
-    if year_range:
-        df = df[(df["last_year"] >= year_range[0]) & (df["first_year"] <= year_range[1])]
-    return df
+def _trade_rollup(df, by, distinct_col, distinct_name):
+    g = (
+        df.groupby(by, sort=False)
+        .agg(trades=("time", "size"), buys=("buy", "sum"), avg_size=("size_bucket", "mean"),
+             **{distinct_name: (distinct_col, "nunique")},
+             first_year=("year", "min"), last_year=("year", "max"))
+        .reset_index()
+    )
+    g["sells"] = g["trades"] - g["buys"]
+    g["avg_size"] = g["avg_size"].astype("float64")  # size_bucket is stored as float32
+    return g
 
 
 def trading_by_politician(states=None, parties=None, chamber=None, committee=None, year_range=None):
-    """One row per politician: trade count, buy/sell split, event-weighted
-    avg size bucket, and how many distinct companies they traded."""
-    df = _trade_filter(_TRADES, year_range)
-    g = (
-        df.groupby("src", sort=False)
-        .agg(trades=("event_count", "sum"), buys=("buys", "sum"), sells=("sells", "sum"),
-             size_weighted=("size_weighted", "sum"), companies=("dst", "nunique"),
-             first_year=("first_year", "min"), last_year=("last_year", "max"))
-        .reset_index()
-    )
-    g["avg_size"] = g["size_weighted"] / g["trades"]
+    """One row per politician: trade count, buy/sell split, avg size bucket,
+    and how many distinct companies they traded (trades dated in range only)."""
+    g = _trade_rollup(trades_in_range("base", year_range), "src", "dst", "companies")
     g = g.merge(POLITICIANS[["Name", "Party", "State", "Chamber", "Committees"]],
-               left_on="src", right_index=True, how="left")
+                left_on="src", right_index=True, how="left")
     g = g[g["Name"] != g["src"]]  # named politicians only
 
     if states:
@@ -418,21 +611,13 @@ def trading_by_politician(states=None, parties=None, chamber=None, committee=Non
         members = set(COMMITTEE_MEMBERS.get(committee, []))
         g = g[g["src"].isin(members)]
 
-    return g.sort_values("trades", ascending=False).drop(columns=["size_weighted"])
+    return g.sort_values("trades", ascending=False)
 
 
 def trading_by_company(sectors=None, industries=None, year_range=None):
-    """One row per company: trade count, buy/sell split, event-weighted avg
-    size bucket, and how many distinct politicians traded it."""
-    df = _trade_filter(_TRADES, year_range)
-    g = (
-        df.groupby("dst", sort=False)
-        .agg(trades=("event_count", "sum"), buys=("buys", "sum"), sells=("sells", "sum"),
-             size_weighted=("size_weighted", "sum"), politicians=("src", "nunique"),
-             first_year=("first_year", "min"), last_year=("last_year", "max"))
-        .reset_index()
-    )
-    g["avg_size"] = g["size_weighted"] / g["trades"]
+    """One row per company: trade count, buy/sell split, avg size bucket,
+    and how many distinct politicians traded it (trades dated in range only)."""
+    g = _trade_rollup(trades_in_range("base", year_range), "dst", "src", "politicians")
     g = g.merge(COMPANIES[["Company", "Sector", "Industry"]], left_on="dst", right_index=True, how="left")
 
     if sectors:
@@ -440,19 +625,19 @@ def trading_by_company(sectors=None, industries=None, year_range=None):
     if industries:
         g = g[g["Industry"].isin(industries)]
 
-    return g.sort_values("trades", ascending=False).drop(columns=["size_weighted"])
+    return g.sort_values("trades", ascending=False)
 
 
 def trading_sector_rollup(year_range=None):
     """Trade volume by sector, for the 'which sectors get traded most' bar."""
-    df = _trade_filter(_TRADES, year_range)
+    df = trades_in_range("base", year_range)
     df = df.merge(COMPANIES[["Sector"]], left_on="dst", right_index=True, how="left")
     df = df[df["Sector"] != "Unknown"]
     g = (
         df.groupby("Sector", sort=False)
-        .agg(trades=("event_count", "sum"), companies=("dst", "nunique"), politicians=("src", "nunique"),
-             size_weighted=("size_weighted", "sum"))
+        .agg(trades=("time", "size"), companies=("dst", "nunique"), politicians=("src", "nunique"),
+             avg_size=("size_bucket", "mean"))
         .reset_index()
     )
-    g["avg_size"] = g["size_weighted"] / g["trades"]
-    return g.sort_values("trades", ascending=False).drop(columns=["size_weighted"])
+    g["avg_size"] = g["avg_size"].astype("float64")
+    return g.sort_values("trades", ascending=False)
